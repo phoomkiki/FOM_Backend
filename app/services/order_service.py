@@ -9,6 +9,7 @@ from app.services.auth_service import get_current_user
 from app.services.data_api import get_one, insert_rows, patch_rows, select_rows
 from app.services.common import owned_order
 from app.services.recommendation_service import mark_ordered
+from app.services import payment_service
 async def create_order(payload: OrderCreate, user: AuthUser = Depends(get_current_user)):
     address = await get_one("addresses", {"address_id": f"eq.{payload.address_id}", "user_id": f"eq.{user.user_id}"})
     if not address:
@@ -16,6 +17,7 @@ async def create_order(payload: OrderCreate, user: AuthUser = Depends(get_curren
     shop = await get_one("shops", {"shop_id": f"eq.{payload.shop_id}", "is_open": "eq.true"})
     if not shop:
         raise HTTPException(409, "This shop is not accepting orders.")
+    payment_service.validate_payee(shop)
     menu_ids = list({item.menu_id for item in payload.items})
     menus = await select_rows("menus", filters={"menu_id": f"in.({','.join(map(str, menu_ids))})", "shop_id": f"eq.{payload.shop_id}", "is_available": "eq.true", "deleted_at": "is.null"}, limit=100)
     menu_map = {m["menu_id"]: m for m in menus}
@@ -85,10 +87,15 @@ async def create_order(payload: OrderCreate, user: AuthUser = Depends(get_curren
                     "option_name": opt["option_name"], "extra_price": opt["extra_price"],
                 })
     await mark_ordered(user.user_id, payload.shop_id, [menu["menu_id"] for _, menu, *_ in prepared], order["order_id"])
+    payment, payment_error = None, None
+    try:
+        _, payment = await payment_service.issue_payment(order, shop)
+    except HTTPException as exc:
+        payment_error = exc.detail
     return {**order, "items": [{"menu_id": m["menu_id"], "menu_name": m["menu_name"], "quantity": i.quantity,
                                  "unit_price": str(p), "line_total": str(t), "options": o}
-                                for i, m, p, t, o in prepared]}
-
+                                for i, m, p, t, o in prepared],
+            "payment": payment, "payment_error": payment_error}
 
 async def my_orders(status_filter: str | None = None, limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0),
                     user: AuthUser = Depends(get_current_user)):

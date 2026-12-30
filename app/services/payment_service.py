@@ -2,34 +2,105 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fastapi import Depends, HTTPException
+from app.core.config import settings
 from app.schemas.auth import AuthUser
 from app.schemas.domain import PaymentCreate, PaymentReview, SlipSubmit
 from app.services.auth_service import get_current_user
 from app.services.data_api import get_one, insert_rows, patch_rows, select_rows
 from app.services.common import _promptpay_payload, owned_order, require_role
+from app.services.payment_qr import qr_images
+
+QR_TTL_MINUTES = 15
+def _is_expired(value: str) -> bool:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
+
+
+def _demo_id() -> str:
+    return (getattr(settings, "demo_promptpay_id", None) or "").strip()
+
+
+def _is_demo(shop: dict | None) -> bool:
+    return not str((shop or {}).get("promptpay_id") or "").strip() and bool(_demo_id())
+
+
+def resolve_payee(shop: dict | None) -> tuple[str, bool]:
+    """PromptPay ID ที่ลูกค้าต้องโอนให้ คืน (id, เป็นเบอร์ทดสอบหรือไม่)
+
+    ใช้ของร้านก่อน ถ้าร้านยังไม่ตั้งไว้จะใช้เบอร์ทดสอบจาก env DEMO_PROMPTPAY_ID (สำหรับ demo เท่านั้น
+    ตอนใช้งานจริงให้ลบตัวแปรนี้ออก ไม่งั้นร้านที่ลืมตั้งค่าจะรับเงินเข้าบัญชีทดสอบ)
+    """
+    own = str((shop or {}).get("promptpay_id") or "").strip()
+    if own:
+        return own, False
+    if _demo_id():
+        return _demo_id(), True
+    raise HTTPException(422, "Shop has not configured a PromptPay ID.")
+
+
+def validate_payee(shop: dict | None) -> None:
+    """เรียกก่อนสร้างออเดอร์ เพื่อไม่ให้เกิดออเดอร์ที่จ่ายเงินไม่ได้ (422 ถ้าไม่มี/รูปแบบ ID ไม่ถูก)"""
+    payee, _ = resolve_payee(shop)
+    _promptpay_payload(payee, Decimal("1.00"))
+
+
+def qr_info(row: dict, *, is_demo: bool, amount: str, expires_at: str) -> dict:
+    """ข้อมูลที่ front ใช้แสดง QR มีทั้ง payload, รูป PNG (data URI) และ SVG"""
+    return {
+        "payment_id": row["payment_id"], "status": row["status"], "amount": amount, "expires_at": expires_at,
+        "payee_is_demo": is_demo, "qr_payload": row["qr_payload"], **qr_images(row["qr_payload"]),
+    }
+
+
+async def issue_payment(order: dict, shop: dict) -> tuple[dict, dict]:
+    """สร้างแถว payments พร้อม QR ให้ออเดอร์ที่ยังไม่มี payment (ไม่เช็คสิทธิ์ ผู้เรียกต้องเช็คเอง)"""
+    payee, is_demo = resolve_payee(shop)
+    amount = Decimal(str(order["total_amount"]))
+    qr_payload = _promptpay_payload(payee, amount)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=QR_TTL_MINUTES)
+    rows = await insert_rows("payments", {
+        "order_id": order["order_id"], "amount": str(amount), "qr_payload": qr_payload,
+        "qr_expires_at": expires.isoformat(), "status": "waiting_slip",
+    })
+    if not rows:
+        raise HTTPException(502, "Could not create payment.")
+    return rows[0], qr_info(rows[0], is_demo=is_demo, amount=str(amount), expires_at=expires.isoformat())
+
+
 async def create_payment(payload: PaymentCreate, user: AuthUser = Depends(get_current_user)):
     order = await owned_order(payload.order_id, user)
     if order.get("status") != "pending_payment":
         raise HTTPException(409, "This order is not awaiting payment.")
     existing = await get_one("payments", {"order_id": f"eq.{payload.order_id}"})
-    if existing:
-        if existing.get("status") == "waiting_slip" and datetime.fromisoformat(existing["qr_expires_at"].replace("Z", "+00:00")) > datetime.now(timezone.utc):
-            return {"payment": existing, "qr_payload": existing["qr_payload"], "amount": str(existing["amount"]), "expires_at": existing["qr_expires_at"]}
-        raise HTTPException(409, "A payment record already exists for this order.")
     shop = await get_one("shops", {"shop_id": f"eq.{order['shop_id']}"})
-    if not shop or not shop.get("promptpay_id"):
+    if existing:
+        if existing.get("status") == "waiting_slip" and not _is_expired(existing["qr_expires_at"]):
+            info = qr_info(existing, is_demo=_is_demo(shop), amount=str(existing["amount"]),
+                           expires_at=existing["qr_expires_at"])
+            return {"payment": existing, "qr_payload": info["qr_payload"], "amount": info["amount"],
+                    "expires_at": info["expires_at"], "payee_is_demo": info["payee_is_demo"],
+                    "qr_image_png": info["qr_image_png"], "qr_svg": info["qr_svg"]}
+        raise HTTPException(409, "A payment record already exists for this order.")
+    if not shop:
         raise HTTPException(422, "Shop has not configured a PromptPay ID.")
-    amount = Decimal(str(order["total_amount"]))
-    qr_payload = _promptpay_payload(str(shop["promptpay_id"]), amount)
-    expires = datetime.now(timezone.utc) + timedelta(minutes=15)
-    rows = await insert_rows("payments", {
-        "order_id": payload.order_id, "amount": str(amount), "qr_payload": qr_payload,
-        "qr_expires_at": expires.isoformat(), "status": "waiting_slip",
-    })
-    if not rows:
-        raise HTTPException(502, "Could not create payment.")
-    return {"payment": rows[0], "qr_payload": qr_payload, "amount": str(amount), "expires_at": expires.isoformat(),
+    row, info = await issue_payment(order, shop)
+    return {"payment": row, "qr_payload": info["qr_payload"], "amount": info["amount"],
+            "expires_at": info["expires_at"], "payee_is_demo": info["payee_is_demo"],
+            "qr_image_png": info["qr_image_png"], "qr_svg": info["qr_svg"],
             "note": "QR creation does not confirm payment. Wait for transaction verification or admin review."}
+
+
+async def get_order_payment_qr(order_id: int, user: AuthUser = Depends(get_current_user)):
+    """ดึง QR เดิมของออเดอร์ซ้ำ (เช่น ลูกค้ารีเฟรชหน้า) ใช้ได้ก่อน QR หมดอายุเท่านั้น"""
+    order = await owned_order(order_id, user)
+    payment = await get_one("payments", {"order_id": f"eq.{order_id}"})
+    if not payment:
+        raise HTTPException(404, "No payment has been created for this order.")
+    if payment.get("status") != "waiting_slip":
+        raise HTTPException(409, "This payment is no longer waiting for a slip.")
+    if _is_expired(payment["qr_expires_at"]):
+        raise HTTPException(410, "Payment QR has expired.")
+    shop = await get_one("shops", {"shop_id": f"eq.{order['shop_id']}"})
+    return qr_info(payment, is_demo=_is_demo(shop), amount=str(payment["amount"]), expires_at=payment["qr_expires_at"])
 
 
 async def submit_payment_slip(payment_id: int, payload: SlipSubmit, user: AuthUser = Depends(get_current_user)):

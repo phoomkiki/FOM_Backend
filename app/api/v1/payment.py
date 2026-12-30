@@ -14,6 +14,10 @@ async def create_payment(payload: PaymentCreate, user: AuthUser = Depends(get_cu
 async def submit_payment_slip(payment_id: int, payload: SlipSubmit, user: AuthUser = Depends(get_current_user)):
     return await payment_service.submit_payment_slip(payment_id, payload, user)
 
+@router.get('/orders/{order_id}/payment-qr', tags=['Payments'])
+async def order_payment_qr(order_id: int, user: AuthUser = Depends(get_current_user)):
+    return await payment_service.get_order_payment_qr(order_id, user)
+
 @router.get('/payments/mine', tags=['Payments'])
 async def my_payments(user: AuthUser = Depends(get_current_user)):
     return await payment_service.my_payments(user)
