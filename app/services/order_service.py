@@ -10,6 +10,7 @@ from app.services.data_api import get_one, insert_rows, patch_rows, select_rows
 from app.services.common import owned_order
 from app.services.recommendation_service import mark_ordered
 from app.services import payment_service
+from app.services.order_expiry_service import expire_overdue_orders
 async def create_order(payload: OrderCreate, user: AuthUser = Depends(get_current_user)):
     address = await get_one("addresses", {"address_id": f"eq.{payload.address_id}", "user_id": f"eq.{user.user_id}"})
     if not address:
@@ -99,6 +100,7 @@ async def create_order(payload: OrderCreate, user: AuthUser = Depends(get_curren
 
 async def my_orders(status_filter: str | None = None, limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0),
                     user: AuthUser = Depends(get_current_user)):
+    await expire_overdue_orders(user_id=user.user_id)
     filters = {"user_id": f"eq.{user.user_id}"}
     if status_filter:
         filters["status"] = f"eq.{status_filter}"
@@ -107,6 +109,8 @@ async def my_orders(status_filter: str | None = None, limit: int = Query(30, ge=
 
 async def get_order(order_id: int, user: AuthUser = Depends(get_current_user)):
     order = await owned_order(order_id, user)
+    if order["status"] == "pending_payment" and await expire_overdue_orders(order_id=order_id):
+        order = await owned_order(order_id, user)
     items = await select_rows("order_items", filters={"order_id": f"eq.{order_id}"}, limit=100)
     for item in items:
         item["options"] = await select_rows("order_item_options", filters={"order_item_id": f"eq.{item['order_item_id']}"}, limit=100)

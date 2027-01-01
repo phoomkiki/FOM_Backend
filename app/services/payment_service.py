@@ -9,6 +9,7 @@ from app.services.auth_service import get_current_user
 from app.services.data_api import get_one, insert_rows, patch_rows, select_rows
 from app.services.common import _promptpay_payload, owned_order, require_role
 from app.services.payment_qr import qr_images
+from app.services.order_expiry_service import expire_overdue_orders
 
 QR_TTL_MINUTES = 15
 def _is_expired(value: str) -> bool:
@@ -68,6 +69,8 @@ async def issue_payment(order: dict, shop: dict) -> tuple[dict, dict]:
 
 async def create_payment(payload: PaymentCreate, user: AuthUser = Depends(get_current_user)):
     order = await owned_order(payload.order_id, user)
+    if order.get("status") == "pending_payment" and await expire_overdue_orders(order_id=order["order_id"]):
+        raise HTTPException(409, "This order was cancelled because the payment window has passed.")
     if order.get("status") != "pending_payment":
         raise HTTPException(409, "This order is not awaiting payment.")
     existing = await get_one("payments", {"order_id": f"eq.{payload.order_id}"})
@@ -92,12 +95,15 @@ async def create_payment(payload: PaymentCreate, user: AuthUser = Depends(get_cu
 async def get_order_payment_qr(order_id: int, user: AuthUser = Depends(get_current_user)):
     """ดึง QR เดิมของออเดอร์ซ้ำ (เช่น ลูกค้ารีเฟรชหน้า) ใช้ได้ก่อน QR หมดอายุเท่านั้น"""
     order = await owned_order(order_id, user)
+    if order.get("status") != "pending_payment":
+        raise HTTPException(409, "This order is not awaiting payment.")
     payment = await get_one("payments", {"order_id": f"eq.{order_id}"})
     if not payment:
         raise HTTPException(404, "No payment has been created for this order.")
     if payment.get("status") != "waiting_slip":
         raise HTTPException(409, "This payment is no longer waiting for a slip.")
     if _is_expired(payment["qr_expires_at"]):
+        await expire_overdue_orders(order_id=order_id)  # QR หมดอายุ ยกเลิกออเดอร์ให้เลย
         raise HTTPException(410, "Payment QR has expired.")
     shop = await get_one("shops", {"shop_id": f"eq.{order['shop_id']}"})
     return qr_info(payment, is_demo=_is_demo(shop), amount=str(payment["amount"]), expires_at=payment["qr_expires_at"])
@@ -107,11 +113,14 @@ async def submit_payment_slip(payment_id: int, payload: SlipSubmit, user: AuthUs
     payment = await get_one("payments", {"payment_id": f"eq.{payment_id}"})
     if not payment:
         raise HTTPException(404, "Payment not found.")
-    await owned_order(payment["order_id"], user)
+    order = await owned_order(payment["order_id"], user)
+    if order.get("status") != "pending_payment":
+        raise HTTPException(409, "This order is no longer awaiting payment.")
     if payment.get("status") != "waiting_slip":
         raise HTTPException(409, "This payment is no longer waiting for a slip.")
     if datetime.fromisoformat(payment["qr_expires_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
         await patch_rows("payments", {"payment_id": f"eq.{payment_id}"}, {"status": "expired"})
+        await expire_overdue_orders(order_id=payment["order_id"])  # ยกเลิกออเดอร์ที่หมดเวลา
         raise HTTPException(410, "Payment QR has expired.")
     rows = await patch_rows("payments", {"payment_id": f"eq.{payment_id}", "status": "eq.waiting_slip"},
                             {"slip_image_url": payload.slip_image_url, "status": "manual_check"})
@@ -121,6 +130,7 @@ async def submit_payment_slip(payment_id: int, payload: SlipSubmit, user: AuthUs
 
 
 async def my_payments(user: AuthUser = Depends(get_current_user)):
+    await expire_overdue_orders(user_id=user.user_id)
     orders = await select_rows("orders", filters={"user_id": f"eq.{user.user_id}"}, limit=100)
     ids = [str(o["order_id"]) for o in orders]
     if not ids:
@@ -130,6 +140,7 @@ async def my_payments(user: AuthUser = Depends(get_current_user)):
 
 async def admin_payments(verify_status: str | None = None, user: AuthUser = Depends(get_current_user)):
     require_role(user, "admin")
+    await expire_overdue_orders()
     filters = {"status": f"eq.{verify_status}"} if verify_status else None
     return await select_rows("payments", filters=filters, order="payment_id.desc", limit=100)
 

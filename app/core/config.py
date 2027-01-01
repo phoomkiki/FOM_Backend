@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     # เบอร์ PromptPay ทดสอบ ใช้แทนเมื่อร้านยังไม่ตั้ง promptpay_id (เฉพาะ demo ตอนใช้งานจริงให้ลบออก)
     demo_promptpay_id: str | None = None
 
+    # ใช้ป้องกัน endpoint ที่ตัวตั้งเวลา (Vercel Schedules) เรียก Vercel ส่งค่านี้มาใน Authorization: Bearer ให้เอง
+    cron_secret: str | None = None
+
     line_channel_id: str | None = None
     frontend_url: str | None = None
 

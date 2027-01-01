@@ -24,6 +24,7 @@ app/
     payment_service.py, payment_qr.py            สร้างและตรวจการชำระเงิน, วาดรูป QR
     recommender.py, recommendation_service.py    ระบบแนะนำเมนู (numpy ล้วน)
     recommender_params.py                        ค่าโมเดลที่ฝึกแล้ว (สร้างโดย model.export_params)
+    order_expiry_service.py                      ยกเลิกออเดอร์อัตโนมัติเมื่อ QR หมดอายุ
 model/                           ฝึก/ประเมินโมเดล รันในเครื่องเท่านั้น ไม่ถูก deploy
   sql/                           SQL ที่ต้องรันใน Supabase (view menu_sales ฯลฯ)
 migrations/                      Alembic (ดูคำเตือนด้านล่าง)
@@ -55,6 +56,7 @@ python -m pip install -r requirements.txt
 | `FRONTEND_URL` | แนะนำ | origin ของ frontend ที่ deploy แล้ว สำหรับ CORS (ใส่โดเมนล้วน ไม่มี `/` ท้ายและไม่มี path) |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | ไม่ | อายุ access token (ค่าเริ่มต้น 60) |
 | `DEMO_PROMPTPAY_ID` | ไม่ | เบอร์ PromptPay ทดสอบ ใช้แทนเมื่อร้านยังไม่ตั้ง `promptpay_id` (ดูหัวข้อ QR) **ใช้เฉพาะ demo** |
+| `CRON_SECRET` | สำหรับตัวตั้งเวลา | สตริงสุ่มอย่างน้อย 16 ตัวอักษร ใช้ป้องกัน `POST /internal/expire-orders` (Vercel ส่งค่านี้มาใน `Authorization: Bearer ...` ให้เอง) ถ้าไม่ตั้ง endpoint นี้จะตอบ 503 |
 | `DATABASE_URL` | ไม่ | ใช้เฉพาะงาน SQLAlchemy/Alembic โดยตรง ไม่จำเป็นตอนรัน API |
 
 ### รัน server
@@ -84,6 +86,7 @@ python -m pytest
 | ออเดอร์ | `POST /orders`, `GET /orders/mine`, `GET /orders/{order_id}`, `PATCH /orders/{order_id}/status` |
 | ชำระเงิน | `POST /payments`, `GET /orders/{order_id}/payment-qr`, `POST /payments/{payment_id}/slip`, `GET /payments/mine`, แอดมิน: `GET /admin/payments`, `PATCH /admin/payments/{payment_id}/review` |
 | แนะนำเมนู | `GET /shops/{shop_id}/recommendations?limit=5&new_only=false` |
+| ตั้งเวลา | `POST /internal/expire-orders` (ซ่อนจาก `/docs` ต้องมี `CRON_SECRET`) เรียกโดย Vercel Schedules เท่านั้น |
 | อื่น ๆ | โปรไฟล์ ที่อยู่ ร้าน เมนูและตัวเลือก แท็ก การจัดส่ง คืนเงิน ความเป็นส่วนตัว แอดมิน ดูครบที่ `/docs` และ `docs/API-FLOW.md` |
 
 ### สิทธิ์ผู้ใช้
@@ -124,12 +127,36 @@ python -m pytest
 - front เลือกใช้แบบใดแบบหนึ่ง: `qr_payload` (วาด QR เอง), `qr_image_png` (ใส่ `<img src>` ได้ทันที) หรือ `qr_svg` (ย่อขยายได้ มีพื้นหลังขาวเสมอ)
 - ยอดเงินมาจาก `orders.total_amount` ฝั่ง server เสมอ ไม่รับจาก client
 - QR หมดอายุใน **15 นาที** (`QR_TTL_MINUTES` ใน `payment_service.py`)
-- ถ้าหน้าจอรีเฟรช ให้ดึง QR เดิมด้วย `GET /orders/{order_id}/payment-qr` (404 ยังไม่เคยสร้าง, 409 ส่งสลิปแล้ว, 410 หมดอายุ)
+- ถ้าหน้าจอรีเฟรช ให้ดึง QR เดิมด้วย `GET /orders/{order_id}/payment-qr` (404 ยังไม่เคยสร้าง, 409 ออเดอร์ไม่ได้รอชำระแล้วหรือส่งสลิปแล้ว, 410 QR เพิ่งหมดอายุ)
 - ถ้าสร้าง QR ไม่สำเร็จหลังสร้างออเดอร์แล้ว จะได้ `payment: null` พร้อมข้อความใน `payment_error` และเรียก `POST /payments` ซ้ำได้
 - `POST /payments` ใช้สร้าง/ขอ QR ของออเดอร์เดิมได้เช่นกัน และตอนนี้ response มี `qr_image_png`, `qr_svg`, `payee_is_demo` เพิ่มจากเดิม
 - บัญชีรับเงินคือ `shops.promptpay_id` ของร้าน ถ้าร้านไม่ตั้งไว้จะใช้ `DEMO_PROMPTPAY_ID` และ `payee_is_demo` เป็น `true` (front ควรแสดงป้ายเตือน) ถ้าไม่มีทั้งสองอย่างหรือรูปแบบ ID ผิด `POST /orders` จะตอบ 422 **ก่อน** สร้างออเดอร์
 
 > **ตอนใช้งานจริงให้ลบ `DEMO_PROMPTPAY_ID` ออกจาก `.env` และ Vercel** ไม่เช่นนั้นร้านที่ลืมตั้ง `promptpay_id` จะรับเงินเข้าบัญชีทดสอบ
+
+## ยกเลิกออเดอร์อัตโนมัติเมื่อ QR หมดอายุ
+
+กติกาอยู่ใน `app/services/order_expiry_service.py`
+
+| สถานการณ์ | ผล |
+|---|---|
+| ออเดอร์ `pending_payment` และ QR (payment `waiting_slip`) เลย `qr_expires_at` | payment เป็น `expired` ออเดอร์เป็น `cancelled` (`cancelled_by = "system"`, `cancel_reason = "Payment QR expired"`) และบันทึก `order_status_logs` |
+| ออเดอร์ `pending_payment` ที่ไม่มีแถว payment เลย (สร้าง QR ไม่สำเร็จ หรือเป็นออเดอร์เก่า) | ยกเลิกเมื่อผ่าน 30 นาทีนับจากสร้างออเดอร์ (`cancel_reason = "Payment was not started in time"`) |
+| ลูกค้าส่งสลิปแล้ว (`manual_check`) หรือสถานะอื่น | ไม่แตะ ปล่อยให้แอดมินตรวจตามเดิม |
+
+การอัปเดตทุกขั้นมีเงื่อนไขสถานะเดิม จึงปลอดภัยเมื่อชนกับการส่งสลิปหรือแอดมินอนุมัติพอดี รันซ้ำได้ และถ้ารอบก่อนทำค้างครึ่งทางรอบหน้าซ่อมให้เอง
+
+ระบบทำงาน 2 ทางประกอบกัน
+
+1. **ตรวจตอนมีคนเปิดดู:** `GET /orders/mine`, `GET /orders/{id}`, `GET /orders/{id}/payment-qr`, `POST /payments`, `POST /payments/{id}/slip`, `GET /payments/mine`, `GET /shops/{id}/orders` (owner/admin), `GET /admin/orders`, `GET /admin/payments` คนที่เปิดดูจึงเห็นสถานะถูกต้องทันที
+2. **งานตั้งเวลา:** `POST /api/v1/internal/expire-orders` กวาดทั้งระบบทุก 15 นาที (ตั้งค่าที่ `vercel.json` ดูหัวข้อ Deploy) ครั้งละไม่เกิน 50 ออเดอร์ ที่เหลือรอรอบหน้า
+
+ผลต่อ frontend
+
+- ไม่มี push แจ้งลูกค้า (ระบบมีแค่ LINE Login) front ให้ poll `GET /orders/{id}` ซึ่งจะได้ `status: "cancelled"`, `cancelled_by: "system"` และ `cancel_reason`
+- หลังถูกยกเลิก ไม่ออก QR ใหม่ให้ออเดอร์เดิม ลูกค้าต้องสั่งใหม่
+- ส่งสลิปหลังหมดอายุ ตอบ 410 และออเดอร์ถูกยกเลิกพร้อมกัน ส่วนการขอ QR หรือส่งสลิปของออเดอร์ที่ไม่ได้รอชำระแล้วตอบ 409
+- QR PromptPay ที่ระบุยอดไม่หมดอายุที่ฝั่งธนาคาร ถ้าลูกค้าสแกนภาพเก่าแล้วโอนหลังออเดอร์ถูกยกเลิก ต้องคืนเงินผ่านกระบวนการ `refunds` ระบบนี้ป้องกันไม่ได้
 
 ## ระบบแนะนำเมนู
 
@@ -186,6 +213,41 @@ git add app/services/recommender_params.py
 - ตั้ง env ที่ Vercel → Project Settings → Environment Variables ตามตารางด้านบน แล้ว **Redeploy** เพราะค่าใหม่มีผลกับ deployment ใหม่เท่านั้น
 - แนะนำตั้ง Vercel Function Region ให้ใกล้ Supabase (ตอนนี้ Supabase อยู่ `ap-northeast-1` โตเกียว) เพื่อลดเวลาตอบ
 
+### ตั้งเวลายกเลิกออเดอร์ (Vercel Schedules)
+
+1. สร้าง `CRON_SECRET` แล้วตั้งใน Vercel (Project Settings → Environment Variables) และใน `.env` ถ้าอยากทดสอบในเครื่อง
+
+   ```powershell
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+2. เพิ่ม `schedules` ใน `vercel.json` (รวมกับ `regions` เดิมถ้ามี)
+
+   ```json
+   {
+     "$schema": "https://openapi.vercel.sh/vercel.json",
+     "schedules": {
+       "expire-orders": {
+         "schedule": "*/15 * * * *",
+         "path": "/api/v1/internal/expire-orders",
+         "requestMethod": "POST"
+       }
+     }
+   }
+   ```
+
+3. commit, push แล้ว **Redeploy** (Vercel เก็บค่า `CRON_SECRET` ตอน deploy) ตรวจที่ Project → Schedules
+
+ข้อควรรู้เกี่ยวกับแผน Hobby: Vercel Schedules ตั้งถี่สุดได้ทุก 15 นาที ต้อง **ไม่ใส่ `jitter`** และเวลารันคลาดเคลื่อนได้ในหน้าต่าง 15 นาที (ยังเป็น beta เงื่อนไขอาจเปลี่ยน ดูเอกสาร Vercel) ออเดอร์ที่ไม่มีใครเปิดดูจึงอาจค้างสถานะเดิมในฐานข้อมูลได้ราวครึ่งชั่วโมง ส่วนคนที่เปิดดูจะเห็นสถานะที่ถูกต้องเสมอ เพราะระบบตรวจตอนเปิดดู
+
+ทดสอบเรียกเอง (PowerShell)
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "https://<โดเมนของ back>/api/v1/internal/expire-orders" -Headers @{ Authorization = "Bearer <CRON_SECRET>" }
+```
+
+ตอบ `cancelled` (จำนวน) และ `order_ids` ที่ถูกยกเลิกในรอบนั้น
+
 ### เพิ่มหรือเปลี่ยน dependency
 
 ```powershell
@@ -199,8 +261,8 @@ git add pyproject.toml uv.lock requirements.txt
 
 ## ข้อจำกัดที่ยังไม่ได้ทำ
 
-- ยังไม่มีงานเบื้องหลัง เช่น ยกเลิกออเดอร์อัตโนมัติเมื่อ QR หมดอายุ (ปัจจุบันมีเฉพาะ mock ที่ frontend)
-- เมื่อ QR หมดอายุแล้ว `POST /payments` ตอบ 409 ยังออก QR ใหม่ให้ออเดอร์เดิมไม่ได้
+- ออเดอร์ที่ QR หมดอายุถูกยกเลิกถาวร ไม่ออก QR ใหม่ให้ออเดอร์เดิม ลูกค้าต้องสั่งใหม่
+- ตัวตั้งเวลาบน Vercel Hobby รันถี่สุดทุก 15 นาที (และยังเป็น beta) ออเดอร์ที่ไม่มีใครเปิดดูอาจค้างสถานะเดิมในฐานข้อมูลได้ชั่วคราว
 - การอัปโหลดรูป (สลิป หลักฐานการส่ง) ยังใช้งานไม่ได้ `POST /payments/{payment_id}/slip` รับเป็น `slip_image_url`
 
 ## ปัญหาที่พบบ่อย
@@ -216,6 +278,10 @@ git add pyproject.toml uv.lock requirements.txt
 | `GET /shops/{id}/recommendations` ตอบ 503 | ยังไม่ได้รัน `python -m model.export_params` และ commit `recommender_params.py` |
 | front เรียก API แล้วติด CORS | ตั้ง `FRONTEND_URL` ให้ตรงกับ origin ของ frontend แล้ว Redeploy |
 | `git push` ขึ้น Authentication failed | GitHub ไม่รับรหัสผ่านแล้ว ใช้ `gh auth login` หรือ Personal Access Token |
+| `POST /internal/expire-orders` ตอบ 503 | ยังไม่ได้ตั้ง `CRON_SECRET` (ตั้งแล้วต้อง Redeploy) |
+| `POST /internal/expire-orders` ตอบ 401 | `Authorization` ไม่ตรงกับ `CRON_SECRET` ที่ deployment ปัจจุบัน ตั้งใหม่แล้ว Redeploy |
+| Deploy ล้มหลังเพิ่ม `schedules` | แผน Hobby ตั้งถี่สุด 15 นาที และห้ามใส่ `jitter` ตรวจ `vercel.json` |
+| ออเดอร์ที่ QR หมดอายุยังขึ้น `pending_payment` | ตัวตั้งเวลายังไม่รัน/ยังไม่มีใครเปิดดู ลองเรียก `GET /orders/{id}` หรือ `POST /internal/expire-orders` เอง |
 
 ## ฐานข้อมูลและความปลอดภัย
 

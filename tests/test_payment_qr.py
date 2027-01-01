@@ -40,9 +40,25 @@ class Fake:
             self.inserted.append((table, row))
             return [{**row, "payment_id": 99}]
 
+        self.expire_calls, self.expire_result, self.patched = [], [], []
+
+        async def expire(**kw):
+            self.expire_calls.append(kw)
+            return self.expire_result
+
+        async def patch_rows(table, filters, body):
+            self.patched.append((table, filters, body))
+            return [{"payment_id": 5, **body}]
+
+        async def select_rows(table, **kw):
+            return self.tables.get(f"select:{table}", [])
+
         monkeypatch.setattr(ps, "owned_order", owned_order)
         monkeypatch.setattr(ps, "get_one", get_one)
         monkeypatch.setattr(ps, "insert_rows", insert_rows)
+        monkeypatch.setattr(ps, "expire_overdue_orders", expire)
+        monkeypatch.setattr(ps, "patch_rows", patch_rows)
+        monkeypatch.setattr(ps, "select_rows", select_rows)
         monkeypatch.setattr(ps.settings, "demo_promptpay_id", None, raising=False)
 
 
@@ -167,6 +183,76 @@ def test_refetch_error_cases(monkeypatch, payment, code):
     with pytest.raises(HTTPException) as exc:
         fetch_qr()
     assert exc.value.status_code == code
+
+
+# ---------- ยกเลิกออเดอร์อัตโนมัติเมื่อ QR หมดอายุ ----------
+def test_create_payment_for_an_overdue_order_reports_cancellation(monkeypatch):
+    fake = Fake(monkeypatch, payment=existing_payment(qr_expires_at=iso(-1)))
+    fake.expire_result = [7]
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(ps.create_payment(SimpleNamespace(order_id=7), USER))
+    assert exc.value.status_code == 409 and "cancelled" in exc.value.detail
+    assert fake.expire_calls == [{"order_id": 7}] and fake.inserted == []
+
+
+def test_create_payment_skips_the_expiry_check_for_orders_not_pending(monkeypatch):
+    fake = Fake(monkeypatch, order_row=order(status="cancelled"))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(ps.create_payment(SimpleNamespace(order_id=7), USER))
+    assert exc.value.status_code == 409 and fake.expire_calls == []
+
+
+def test_refetch_for_a_cancelled_order_is_409(monkeypatch):
+    Fake(monkeypatch, order_row=order(status="cancelled"), payment=existing_payment(status="expired"))
+    with pytest.raises(HTTPException) as exc:
+        fetch_qr()
+    assert exc.value.status_code == 409
+
+
+def test_refetch_after_expiry_cancels_the_order(monkeypatch):
+    fake = Fake(monkeypatch, payment=existing_payment(qr_expires_at=iso(-1)))
+    with pytest.raises(HTTPException) as exc:
+        fetch_qr()
+    assert exc.value.status_code == 410 and fake.expire_calls == [{"order_id": 7}]
+
+
+def submit(payment_id=5):
+    return asyncio.run(ps.submit_payment_slip(payment_id, SimpleNamespace(slip_image_url="https://x/slip.jpg"), USER))
+
+
+def test_slip_is_accepted_before_expiry(monkeypatch):
+    fake = Fake(monkeypatch, payment=existing_payment())
+    out = submit()
+    assert out["status"] == "manual_check" and fake.expire_calls == []
+    assert fake.patched[0][2] == {"slip_image_url": "https://x/slip.jpg", "status": "manual_check"}
+
+
+def test_late_slip_expires_the_payment_and_cancels_the_order(monkeypatch):
+    fake = Fake(monkeypatch, payment=existing_payment(qr_expires_at=iso(-1)))
+    with pytest.raises(HTTPException) as exc:
+        submit()
+    assert exc.value.status_code == 410
+    assert fake.patched[0][2] == {"status": "expired"} and fake.expire_calls == [{"order_id": 7}]
+
+
+def test_slip_for_a_cancelled_order_is_refused(monkeypatch):
+    fake = Fake(monkeypatch, order_row=order(status="cancelled"), payment=existing_payment())
+    with pytest.raises(HTTPException) as exc:
+        submit()
+    assert exc.value.status_code == 409 and fake.patched == []
+
+
+def test_payment_lists_expire_overdue_orders_first(monkeypatch):
+    fake = Fake(monkeypatch)
+    fake.tables["select:orders"] = [{"order_id": 7}]
+    asyncio.run(ps.my_payments(USER))
+    assert fake.expire_calls == [{"user_id": 10}]
+    asyncio.run(ps.admin_payments(None, SimpleNamespace(user_id=1, role="admin")))
+    assert fake.expire_calls[-1] == {}
+
+
+def test_payment_ttl_matches_the_documented_fifteen_minutes():
+    assert ps.QR_TTL_MINUTES == 15
 
 
 # ---------- เส้นทางจริงของแอป ----------

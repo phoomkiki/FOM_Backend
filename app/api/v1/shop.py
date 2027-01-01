@@ -3,6 +3,7 @@ from app.schemas.auth import AuthUser
 from app.schemas.domain import ShopCreate, ShopUpdate, ShopHourInput
 from app.services.auth_service import get_current_user
 from app.services import shop_service
+from app.services.order_expiry_service import expire_overdue_orders
 router = APIRouter()
 
 @router.get('/shops', tags=['Shops'])
@@ -45,4 +46,6 @@ async def put_shop_hours(shop_id: int, payload: ShopHourInput, user: AuthUser = 
 
 @router.get('/shops/{shop_id}/orders', tags=['Shop Orders'])
 async def shop_orders(shop_id: int, status_filter: str | None = None, limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0), user: AuthUser = Depends(get_current_user)):
+    if getattr(user, 'role', None) in ('owner', 'admin'):
+        await expire_overdue_orders(shop_id=shop_id)  # ออเดอร์ที่ QR หมดอายุต้องขึ้นเป็น cancelled ก่อนแสดงรายการ
     return await shop_service.shop_orders(shop_id, status_filter, limit, offset, user)

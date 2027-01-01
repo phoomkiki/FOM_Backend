@@ -3,6 +3,7 @@ from app.schemas.auth import AuthUser
 from app.schemas.domain import AdminRoleUpdate, ShopApproval, TagReview
 from app.services.auth_service import get_current_user
 from app.services import admin_service
+from app.services.order_expiry_service import expire_overdue_orders
 
 router = APIRouter()
 
@@ -28,6 +29,8 @@ async def admin_shop_approval(shop_id: int, payload: ShopApproval, user: AuthUse
 
 @router.get('/admin/orders', tags=['Admin - Orders'])
 async def admin_orders(status_filter: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), user: AuthUser = Depends(get_current_user)):
+    if getattr(user, 'role', None) == 'admin':
+        await expire_overdue_orders()  # กวาดทั้งระบบก่อนแสดงรายการ
     return await admin_service.admin_orders(status_filter, limit, offset, user)
 
 @router.get('/admin/deliveries', tags=['Admin - Delivery'])

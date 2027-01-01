@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "expire-orders": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/v1/internal/expire-orders",
+      "requestMethod": "POST"
+    }
+  }
+}
